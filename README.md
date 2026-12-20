@@ -69,19 +69,13 @@ smoke and fire had rewound. Two causes, two modules:
    finishes; the rebuild is held until the rewind ends. Cars are rewound with their smoke
    and aren't affected.
 
+## Known limitation
+
+- **Small head and arm shifts just after some cuts** in uncapped cinematics (not at 30 FPS).
+  Probably a side effect of running cinematics above 30 FPS; not being pursued.
+
 ## Parked issues (to return to)
 
-- **Head and gun-arm shift after a cut.** Cutscene `9bfc4952-e37d-4c50-86be-867054dc5243`:
-  a character's head and gun arm shift into place just after cuts (frames 513, 2445). It
-  happens with cinematics uncapped, with or without `FixShotCuts` (with `FixShotCuts=0` the
-  glitchy cuts hid it), and not at 30 FPS. Ruled out: curve sync, between-tick character
-  blending, the camera release/attach at a cut (`[ShotCuts]` test switches). Pose logging
-  (`CutDiagnostics`, renderer `BoneArrayWrapper::setBoneMatrices/setBoneMatrix`): at 513 the
-  713-bone character's bones 356, 436, 392, 463 (about 1 m to the side, 1.4 m / 0.57 m up)
-  jump 2-6 cm on the cut; they're set one by one through the game's set-one-bone helper
-  `+0x4D5C50` (about ten callers), on top of the animation. At 2445 there's no single-update
-  jump, so it's probably a slide over several frames. Next step: the `POSE SET` / `POSE ANIM`
-  lines (written on F9) give those bones' path frame by frame and which system sets them.
 - **Very short white flash at one cut.** In the second cutscene, at the cut at timeline frame
   355 (camera cut is clean in the log). Starts five `CharacterLightTimelineEvent`s and a
   `ParameterCurveTimelineEvent` on that tick; those aren't synced. Not yet checked at 30 FPS.

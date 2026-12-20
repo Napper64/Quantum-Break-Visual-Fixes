@@ -6,7 +6,6 @@
 // [CutsceneDistortion] Timelines.
 
 #include <cmath>
-#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 
@@ -170,8 +169,6 @@ void HookIfBytes(uintptr_t offset, const uint8_t* bytes, size_t size, void* deto
     Log("Diagnostics: %s logging unavailable.", name);
 }
 
-void FlushPoseLines();  // pose section below
-
 void Diagnose(const double* m, float move, float turn) {
     const ULONGLONG now = GetTickCount64();
     const bool active = g_timeline && now - g_timelineTick < kActiveMs;
@@ -185,10 +182,7 @@ void Diagnose(const double* m, float move, float turn) {
             Log("CINEMATIC end.");
         }
     }
-    if (GetAsyncKeyState(VK_F9) & 1) {
-        FlushPoseLines();
-        Log("MARK (F9) at time %.3f", g_time);
-    }
+    if (GetAsyncKeyState(VK_F9) & 1) Log("MARK (F9) at time %.3f", g_time);
     if (!active) return;
     // Camera manager mode, and where each global camera's View is ("=" if it is the one rendered).
     const int mode = Field<int>(reinterpret_cast<void*>(Abs(kCameraMode)), 0);
@@ -253,272 +247,6 @@ bool HookRenderWorld() {
     return true;
 }
 
-// --- Character poses (rend::BoneArrayWrapper, renderer exports) --------------------------
-// During a cinematic, every pose the game sends (setBoneMatrices: a run of bones from `start`;
-// setBoneMatrix: one bone) is compared with the previous one for that bone array. A bone that
-// moves, relative to bone 0, much more than it usually does in one update is logged as a
-// POSE JUMP, with the calling code. New bone arrays are logged once (POSE track) with their
-// root position, to tell the characters apart.
-
-struct BoneVector {
-    const float* data;  // Matrix4x3 (12 floats) per bone
-    size_t count;
-};
-using SetBoneMatricesFn = void (*)(void* wrapper, int start, const BoneVector* matrices);
-using SetBoneMatricesExFn = void (*)(void* wrapper, int start, const BoneVector* matrices, int x);
-using SetBoneMatrixFn = void (*)(void* wrapper, int index, const float* matrix);
-SetBoneMatricesFn g_setBoneMatrices;
-SetBoneMatricesExFn g_setBoneMatricesEx;
-SetBoneMatrixFn g_setBoneMatrix;
-
-constexpr int kMaxBones = 1024, kMaxPoseTracks = 64;
-struct PoseTrack {
-    void* wrapper;
-    bool single;      // poses from setBoneMatrix (one bone) are tracked separately
-    bool logged;
-    int translation;  // 0: floats 9-11, 1: floats 3, 7, 11
-    float root[3];
-    float prev[kMaxBones][3];
-    float usual[kMaxBones];
-    unsigned seen[kMaxBones];
-    bool corrected[kMaxBones];  // array track: bone is also set on its own
-};
-PoseTrack g_poses[kMaxPoseTracks];
-int g_poseCount;
-SRWLOCK g_poseLock = SRWLOCK_INIT;
-
-bool CinematicActive() { return g_timeline && GetTickCount64() - g_timelineTick < kActiveMs; }
-
-void Translation(const PoseTrack& t, const float* m, float out[3]) {
-    if (t.translation == 0) {
-        out[0] = m[9], out[1] = m[10], out[2] = m[11];
-    } else {
-        out[0] = m[3], out[1] = m[7], out[2] = m[11];
-    }
-}
-
-PoseTrack* FindPose(void* wrapper, bool single, const float* firstMatrix) {
-    for (int i = 0; i < g_poseCount; ++i) {
-        if (g_poses[i].wrapper == wrapper && g_poses[i].single == single) return &g_poses[i];
-    }
-    if (g_poseCount >= kMaxPoseTracks) return nullptr;
-    PoseTrack& t = g_poses[g_poseCount++];
-    memset(&t, 0, sizeof t);
-    t.wrapper = wrapper;
-    t.single = single;
-    // World positions are large; rotation entries are at most 1.
-    const float a = fabsf(firstMatrix[9]) + fabsf(firstMatrix[10]) + fabsf(firstMatrix[11]);
-    const float b = fabsf(firstMatrix[3]) + fabsf(firstMatrix[7]) + fabsf(firstMatrix[11]);
-    t.translation = a >= b ? 0 : 1;
-    return &t;
-}
-
-// Pose lines are kept in memory; F9 writes the ones from the last 4 seconds (before MARK).
-struct PoseLine {
-    ULONGLONG tick;
-    char text[256];
-};
-constexpr unsigned kPoseRing = 32768;
-constexpr ULONGLONG kPoseWindowMs = 4000;
-PoseLine g_poseRing[kPoseRing];
-unsigned long long g_poseNext, g_poseWritten;
-
-// Call with g_poseLock held.
-void PoseRec(const char* fmt, ...) {
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    PoseLine& line = g_poseRing[g_poseNext % kPoseRing];
-    line.tick = GetTickCount64();
-    const int n = snprintf(line.text, sizeof line.text, "%02u:%02u:%02u.%03u ", st.wHour,
-                           st.wMinute, st.wSecond, st.wMilliseconds);
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(line.text + n, sizeof line.text - n, fmt, ap);
-    va_end(ap);
-    ++g_poseNext;
-}
-
-// The game's set-one-bone helper (+0x4D5C50, calls setBoneMatrix); records its caller so pose
-// lines name the system that set the bone.
-constexpr uintptr_t kSetOneBone = 0x4D5C50;
-const uint8_t kSetOneBoneBytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
-                                    0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20};
-using SetOneBoneFn = void (*)(void* object, int index, const float* matrix);
-SetOneBoneFn g_setOneBone;
-thread_local void* t_boneCaller;
-
-void SetOneBone(void* object, int index, const float* matrix) {
-    t_boneCaller = __builtin_return_address(0);
-    g_setOneBone(object, index, matrix);
-    t_boneCaller = nullptr;
-}
-
-void NotePose(void* wrapper, int start, const float* matrices, size_t count, bool single,
-              void* ret) {
-    if (!matrices || !count || start < 0 || !CinematicActive()) return;
-    AcquireSRWLockExclusive(&g_poseLock);
-    PoseTrack* t = FindPose(wrapper, single, matrices);
-    if (t) {
-        if (start == 0) {
-            Translation(*t, matrices, t->root);
-        } else if (single) {
-            // Single bones are measured against the array track's root.
-            for (int i = 0; i < g_poseCount; ++i) {
-                if (g_poses[i].wrapper == wrapper && !g_poses[i].single) {
-                    memcpy(t->root, g_poses[i].root, sizeof t->root);
-                }
-            }
-        }
-        if (!t->logged) {
-            t->logged = true;
-            float extent = 0.f;  // furthest bone from the root: shows the units
-            for (size_t k = 0; k < count; ++k) {
-                float q[3];
-                Translation(*t, matrices + 12 * k, q);
-                const float dx = q[0] - t->root[0], dy = q[1] - t->root[1], dz = q[2] - t->root[2];
-                extent = fmaxf(extent, sqrtf(dx * dx + dy * dy + dz * dz));
-            }
-            PoseRec("POSE track t=%.3f wrapper %p %s bones %zu from %d root (%.2f, %.2f, %.2f) "
-                "extent %.3f from exe+0x%llX",
-                g_time, wrapper, single ? "single" : "array", count, start, t->root[0],
-                t->root[1], t->root[2], extent,
-                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ret) - Abs(0)));
-        }
-        // One line per update with jumps: count, and the three largest.
-        int jumped = 0;
-        int top[3] = {-1, -1, -1};
-        float topD[3] = {0.f, 0.f, 0.f};
-        float topP[3][3] = {};
-        for (size_t k = 0; k < count && start + static_cast<int>(k) < kMaxBones; ++k) {
-            const int bone = start + static_cast<int>(k);
-            float p[3];
-            Translation(*t, matrices + 12 * k, p);
-            for (int c = 0; c < 3; ++c) p[c] -= t->root[c];
-            if (t->seen[bone]) {
-                const float dx = p[0] - t->prev[bone][0], dy = p[1] - t->prev[bone][1],
-                            dz = p[2] - t->prev[bone][2];
-                const float d = sqrtf(dx * dx + dy * dy + dz * dz);
-                if (t->seen[bone] > 10 && d > 0.02f && d > 8.f * t->usual[bone]) {
-                    ++jumped;
-                    for (int r = 0; r < 3; ++r) {
-                        if (d > topD[r]) {
-                            for (int q = 2; q > r; --q) {
-                                topD[q] = topD[q - 1], top[q] = top[q - 1];
-                                memcpy(topP[q], topP[q - 1], sizeof topP[q]);
-                            }
-                            topD[r] = d, top[r] = bone;
-                            memcpy(topP[r], p, sizeof p);
-                            break;
-                        }
-                    }
-                }
-                t->usual[bone] = 0.9f * t->usual[bone] + 0.1f * d;
-            }
-            // Every update of a bone that is also set on its own: its position from the
-            // correction (SET, with the caller) and from the animation pose (ANIM).
-            if (single) {
-                for (int i = 0; i < g_poseCount; ++i) {
-                    if (g_poses[i].wrapper == wrapper && !g_poses[i].single) {
-                        g_poses[i].corrected[bone] = true;
-                    }
-                }
-                PoseRec("POSE SET F%u t=%.3f wrapper %p bone %d at (%.3f, %.3f, %.3f) from "
-                        "exe+0x%llX",
-                        g_frame, g_time, wrapper, bone, p[0], p[1], p[2],
-                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ret) - Abs(0)));
-            } else if (t->corrected[bone]) {
-                PoseRec("POSE ANIM F%u t=%.3f wrapper %p bone %d at (%.3f, %.3f, %.3f)", g_frame,
-                        g_time, wrapper, bone, p[0], p[1], p[2]);
-            }
-            t->prev[bone][0] = p[0], t->prev[bone][1] = p[1], t->prev[bone][2] = p[2];
-            ++t->seen[bone];
-        }
-        if (jumped) {
-            char list[192] = "";
-            for (int r = 0, n = 0; r < 3 && top[r] >= 0; ++r) {
-                n += snprintf(list + n, sizeof list - n, " %d:%.3f(%.2f,%.2f,%.2f)", top[r],
-                              topD[r], topP[r][0], topP[r][1], topP[r][2]);
-            }
-            PoseRec("POSE JUMP F%u t=%.3f wrapper %p %s from exe+0x%llX: %d of %zu bones;%s",
-                g_frame, g_time, wrapper, single ? "single" : "array",
-                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ret) - Abs(0)),
-                jumped, count, list);
-        }
-    }
-    ReleaseSRWLockExclusive(&g_poseLock);
-}
-
-void SetBoneMatrices(void* wrapper, int start, const BoneVector* matrices) {
-    if (matrices) {
-        NotePose(wrapper, start, matrices->data, matrices->count, false,
-                 __builtin_return_address(0));
-    }
-    g_setBoneMatrices(wrapper, start, matrices);
-}
-
-void SetBoneMatricesEx(void* wrapper, int start, const BoneVector* matrices, int x) {
-    if (matrices) {
-        NotePose(wrapper, start, matrices->data, matrices->count, false,
-                 __builtin_return_address(0));
-    }
-    g_setBoneMatricesEx(wrapper, start, matrices, x);
-}
-
-void SetBoneMatrix(void* wrapper, int index, const float* matrix) {
-    void* caller = t_boneCaller ? t_boneCaller : __builtin_return_address(0);
-    NotePose(wrapper, index, matrix, 1, true, caller);
-    g_setBoneMatrix(wrapper, index, matrix);
-}
-
-void FlushPoseLines() {
-    AcquireSRWLockExclusive(&g_poseLock);
-    const ULONGLONG now = GetTickCount64();
-    unsigned long long first = g_poseWritten;
-    if (g_poseNext - first > kPoseRing) first = g_poseNext - kPoseRing;
-    while (first < g_poseNext && now - g_poseRing[first % kPoseRing].tick > kPoseWindowMs) ++first;
-    Log("---- %llu pose lines from the last %llu s", g_poseNext - first, kPoseWindowMs / 1000);
-    for (unsigned long long i = first; i < g_poseNext; ++i) {
-        Log("  %s", g_poseRing[i % kPoseRing].text);
-    }
-    g_poseWritten = g_poseNext;
-    ReleaseSRWLockExclusive(&g_poseLock);
-}
-
-void HookPoses() {
-    void* oneBone = reinterpret_cast<void*>(Abs(kSetOneBone));
-    if (!BytesMatch(kSetOneBone, kSetOneBoneBytes, sizeof kSetOneBoneBytes) ||
-        MH_CreateHook(oneBone, reinterpret_cast<void*>(SetOneBone),
-                      reinterpret_cast<void**>(&g_setOneBone)) != MH_OK ||
-        MH_EnableHook(oneBone) != MH_OK) {
-        Log("Diagnostics: set-one-bone caller logging unavailable.");
-    }
-    HMODULE rend = GetModuleHandleW(L"renderer_x64_f.dll");
-    struct {
-        const char* name;
-        void* detour;
-        void** original;
-    } hooks[] = {
-        {"?setBoneMatrices@BoneArrayWrapper@rend@@QEAAXHAEBV?$Vector@V?$Matrix4x3Template@M@m@@"
-         "VHeapAllocator@r@@@r@@@Z",
-         reinterpret_cast<void*>(SetBoneMatrices), reinterpret_cast<void**>(&g_setBoneMatrices)},
-        {"?setBoneMatrices@BoneArrayWrapper@rend@@QEAAXHAEBV?$Vector@V?$Matrix4x3Template@M@m@@"
-         "VHeapAllocator@r@@@r@@H@Z",
-         reinterpret_cast<void*>(SetBoneMatricesEx),
-         reinterpret_cast<void**>(&g_setBoneMatricesEx)},
-        {"?setBoneMatrix@BoneArrayWrapper@rend@@QEAAXHAEBV?$Matrix4x3Template@M@m@@@Z",
-         reinterpret_cast<void*>(SetBoneMatrix), reinterpret_cast<void**>(&g_setBoneMatrix)},
-    };
-    int ok = 0;
-    for (auto& h : hooks) {
-        void* target = rend ? reinterpret_cast<void*>(GetProcAddress(rend, h.name)) : nullptr;
-        if (target && MH_CreateHook(target, h.detour, h.original) == MH_OK &&
-            MH_EnableHook(target) == MH_OK) {
-            ++ok;
-        }
-    }
-    Log("Diagnostics: pose logging %s (%d of 3 hooks).", ok ? "on" : "unavailable", ok);
-}
-
 }  // namespace
 
 bool InstallCutDiagnostics() {
@@ -548,7 +276,6 @@ bool InstallCutDiagnostics() {
     HookIfBytes(kMorphemeUpdate, kMorphemeUpdateBytes, sizeof kMorphemeUpdateBytes,
                 reinterpret_cast<void*>(MorphemeUpdate),
                 reinterpret_cast<void**>(&g_morphemeUpdate), "Morpheme seek");
-    HookPoses();
     Log("Diagnostics: logging every frame of cinematic timelines. Press F9 to mark a moment.");
     return true;
 }

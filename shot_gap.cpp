@@ -69,44 +69,6 @@ IsActiveFn g_cameraIsActive;
 IsActiveFn g_curveIsActive;
 bool g_cameraEventHooked;
 bool g_shotSync;
-// Temporary test switches ([ShotCuts] in the ini, default on): camera shot start / end synced.
-bool g_syncCameraStart = true, g_syncCameraEnd = true;
-// Temporary test ([ShotCuts] KeepCameraAtCuts, default off): at a cut where the next shot on
-// the same track starts on the same tick, skip the old shot's camera release (0x101500, called
-// only from the end step 0x101B00), so the new shot's camera replaces it with no moment
-// without a cinematic camera.
-constexpr uintptr_t kReleaseCamera = 0x101500;
-const uint8_t kReleaseCameraBytes[] = {0x48, 0x8B, 0x05};  // mov rax, [rip+...]
-constexpr size_t kTrackEvents = 0x00, kTrackEventCount = 0x08;
-using ReleaseCameraFn = void (*)(void* entity);
-ReleaseCameraFn g_releaseCamera;
-bool g_keepCameraAtCuts;
-bool g_skipRelease;  // set during an end step at a cut with a following shot
-unsigned g_keptCameras;
-
-void ReleaseCamera(void* entity) {
-    if (g_skipRelease) {
-        if (++g_keptCameras <= 20) Log("Shot cuts test: kept the camera at a cut.");
-        return;
-    }
-    g_releaseCamera(entity);
-}
-
-// True if another camera event on `event`'s track starts at frame `frame`.
-bool NextShotStartsAt(void* event, int frame) {
-    void* track = Field<void*>(event, 0x28);
-    if (!track) return false;
-    void** events = Field<void**>(track, kTrackEvents);
-    const size_t count = Field<size_t>(track, kTrackEventCount);
-    for (size_t i = 0; events && i < count && i < 4096; ++i) {
-        void* other = events[i];
-        if (other && other != event && VTable(other) == Abs(0xAADBD8) &&
-            Field<int>(other, 0x08) == frame) {
-            return true;
-        }
-    }
-    return false;
-}
 unsigned g_syncs;
 unsigned g_finalEnds;
 
@@ -140,15 +102,9 @@ float EndFinalShot(void* event, float time) {
 
 void CameraEventEvaluate(void* event, int phase, float time) {
     if (event && g_shotSync) time = EndFinalShot(event, time);
-    const float raw = time;
     time = SyncShotTime(event, time);
-    // Test: an end step moved onto the cut tick, with the next shot starting at that frame.
-    const int after = event ? Field<int>(event, 0x08) + Field<int>(event, 0x0C) : 0;
-    g_skipRelease = g_keepCameraAtCuts && event && phase == 0 && raw < time &&
-                    time == static_cast<float>(after) && NextShotStartsAt(event, after);
     if (g_cameraEventObserver) g_cameraEventObserver(event, phase, time);
     g_cameraEventEvaluate(event, phase, time);
-    g_skipRelease = false;
 }
 
 bool CameraIsActive(void* event, float time) {
@@ -184,10 +140,8 @@ float SyncShotTime(void* event, float time) {
     float synced = time;
     if (time < begin && begin <= frame) {
         synced = begin;  // shot started this tick
-        if (!g_syncCameraStart && VTable(event) == Abs(kCameraEventVTable)) synced = time;
     } else if (time < after && after <= frame) {
         synced = after;  // shot ended this tick
-        if (!g_syncCameraEnd && VTable(event) == Abs(kCameraEventVTable)) synced = time;
     }
     if (synced != time && start > 0 && ++g_syncs <= 40) {  // skip the cutscene's first frame
         Log("Shot sync: %s event %p frames %d-%.0f time %.3f -> %.3f (frame %.0f).",
@@ -243,24 +197,6 @@ bool InstallFixShotCuts() {
         return false;
     }
     g_shotSync = true;
-    g_syncCameraStart = IniFloat("ShotCuts", "SyncShotStart", 1.f) != 0.f;
-    g_syncCameraEnd = IniFloat("ShotCuts", "SyncShotEnd", 1.f) != 0.f;
-    g_keepCameraAtCuts = IniFloat("ShotCuts", "KeepCameraAtCuts", 0.f) != 0.f;
-    if (g_keepCameraAtCuts) {
-        if (BytesMatch(kReleaseCamera, kReleaseCameraBytes, sizeof kReleaseCameraBytes) &&
-            CreateHook(kReleaseCamera, reinterpret_cast<void*>(ReleaseCamera),
-                       reinterpret_cast<void**>(&g_releaseCamera), "camera release") &&
-            MH_EnableHook(reinterpret_cast<void*>(Abs(kReleaseCamera))) == MH_OK) {
-            Log("Shot cuts test: KeepCameraAtCuts on.");
-        } else {
-            g_keepCameraAtCuts = false;
-            Log("Shot cuts test: camera release hook failed; KeepCameraAtCuts off.");
-        }
-    }
-    if (!g_syncCameraStart || !g_syncCameraEnd) {
-        Log("Shot cuts test: camera shot start sync %s, end sync %s.",
-            g_syncCameraStart ? "on" : "OFF", g_syncCameraEnd ? "on" : "OFF");
-    }
     Log("Shot cuts: shots cover their last frame (3 patches); camera and curve shot changes "
         "synced to the tick (curves need UncapCinematics).");
     return true;
